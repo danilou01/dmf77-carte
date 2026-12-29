@@ -51,6 +51,7 @@
   <div class="toolbar">
     <input id="search" type="search" placeholder="Rechercher une échéance, une ville…" aria-label="Rechercher">
     <select id="filter" aria-label="Filtrer les échéances"><option value="all">Toutes les échéances</option><option value="future">À venir</option><option value="past">Passées</option></select>
+    <button class="secondary" id="refresh">Actualiser JSON</button>
     <button class="secondary" id="fit">Recentrer la carte</button>
     <button class="secondary" id="export">Exporter les échéances</button>
     <label class="secondary" style="border-radius:8px;padding:10px 14px;cursor:pointer;font-weight:650;color:var(--blue)">Importer JSON<input id="import" type="file" accept=".json,application/json" hidden></label>
@@ -64,10 +65,10 @@
     <aside class="side">
       <section class="panel">
         <div class="panelhead"><h2>Échéances</h2><span class="hint" id="count">0 élément</span></div>
-        <div class="events" id="events"><div class="empty">Aucune échéance renseignée pour le moment.</div></div>
+        <div class="events" id="events"><div class="empty">Chargement des échéances…</div></div>
       </section>
       <section class="panel" id="addPanel">
-        <div class="panelhead"><h2 id="formTitle">Ajouter une échéance</h2><span class="hint">Gestion locale</span></div>
+        <div class="panelhead"><h2 id="formTitle">Ajouter une échéance</h2><span class="hint" id="sourceHint">Cache local</span></div>
         <form class="formbody" id="eventForm">
           <input type="hidden" name="id">
           <label>Intitulé<input name="title" required maxlength="100" placeholder="Ex. Réunion des adhérents"></label>
@@ -76,7 +77,7 @@
             <label>Heure<input name="time" type="time"></label>
           </div>
           <label>Ville / lieu<input name="place" maxlength="100" placeholder="Ex. Melun"></label>
-          <label>Catégorie<select name="category"><option>Réunion</option><option>Événement</option><option>Échéance administrative</option><option>Action locale</option><option>Autre</option></select></label>
+          <label>Catégorie<select name="category"><option>Réunion</option><option>Événement</option><option>Échéance administrative</option><option>Action locale</option><option>Instances</option><option>Autre</option></select></label>
           <label>Informations complémentaires<textarea name="notes" rows="2" maxlength="300" placeholder="Adresse, consignes, contact…"></textarea></label>
           <input type="hidden" name="lat"><input type="hidden" name="lng">
           <div class="hint" id="locationHint">Lieu non positionné : cliquez sur la carte pour placer le marqueur.</div>
@@ -85,23 +86,19 @@
             <button type="button" class="secondary" id="cancelEdit" hidden>Annuler la modification</button>
           </div>
         </form>
-        <div class="notice">Les ajouts sont enregistrés dans le navigateur utilisé. Pour publier une échéance à tous les membres, l’administrateur doit mettre à jour les données de référence du site (voir les instructions fournies avec le fichier).</div>
+        <div class="notice">Les données initiales sont chargées depuis <code>data.json</code>. Les modifications locales sont gardées dans le navigateur (pensez à exporter le JSON pour mettre à jour le dépôt).</div>
       </section>
     </aside>
   </div>
-  <div class="footer">DMF77 · Carte d’information associative · À compléter avec les dates et lieux officiels de l’association</div>
+  <div class="footer">DMF77 · Carte d’information associative · Données synchronisées avec data.json</div>
 </main>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
 <script>
 (() => {
   "use strict";
-  // Échéances officielles à publier pour tous les membres :
-  // ajoutez des objets dans DEFAULT_EVENTS puis republiez index.html sur GitHub Pages.
-  // Exemple : {id:"r1",title:"Réunion",date:"2027-01-15",time:"18:00",place:"Melun",
-  // category:"Réunion",notes:"Salle à confirmer",lat:48.539, lng:2.660}
-  const DEFAULT_EVENTS = [];
+  const DATA_URL = "./data.json";
   const STORE_KEY = "dmf77_events_v1";
-  let events = loadEvents();
+  let events = loadLocalEvents();
   let tempMarker = null;
 
   const form = document.getElementById("eventForm");
@@ -109,8 +106,8 @@
   const submitBtn = document.getElementById("submitBtn");
   const cancelEditBtn = document.getElementById("cancelEdit");
   const locationHint = document.getElementById("locationHint");
+  const sourceHint = document.getElementById("sourceHint");
 
-  // Emprise géographique volontairement limitée à la Seine-et-Marne (77).
   const departmentBounds = L.latLngBounds([48.10, 2.38], [49.13, 3.58]);
   const map = L.map("map", {
     maxBounds: departmentBounds,
@@ -133,7 +130,64 @@
       map.setMaxBounds(exactBounds.pad(0.025));
       map.fitBounds(exactBounds,{padding:[12,12]});
     })
-    .catch(() => { /* Le fond OSM reste utilisable si le contour administratif est indisponible. */ });
+    .catch(() => {});
+
+  function toIsoDateOnly(val){
+    if(!val) return "";
+    const str = String(val).trim();
+    if(/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+    const d = new Date(str);
+    if(Number.isNaN(d.getTime())) return "";
+    return d.toISOString().slice(0, 10);
+  }
+
+  function toTimeHHMM(val, fallbackVal){
+    const candidate = val || fallbackVal || "";
+    if(!candidate) return "";
+    const str = String(candidate).trim();
+    if(/^\d{2}:\d{2}$/.test(str)) return str;
+    const d = new Date(str);
+    if(Number.isNaN(d.getTime())) return "";
+    return `${String(d.getUTCHours()).padStart(2,"0")}:${String(d.getUTCMinutes()).padStart(2,"0")}`;
+  }
+
+  function toCoord(val){
+    if(val === "" || val === null || val === undefined) return null;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function normalizeCategory(raw){
+    const t = String(raw || "").trim();
+    if(!t) return "Autre";
+    const low = t.toLowerCase();
+    if(low.includes("réunion") || low.includes("reunion")) return "Réunion";
+    if(low.includes("instance")) return "Instances";
+    if(low.includes("évèn") || low.includes("even")) return "Événement";
+    return t.charAt(0).toUpperCase() + t.slice(1);
+  }
+
+  function normalizeRecord(raw, idx){
+    const title = String(raw.title ?? raw.titre ?? "").trim();
+    const date = toIsoDateOnly(raw.date);
+    const time = toTimeHHMM(raw.time ?? raw.heure, raw["heure du rdv"]);
+    const place = String(raw.place ?? raw.ville ?? "").trim();
+    const category = normalizeCategory(raw.category ?? raw.type);
+    const org = raw.organisateur ? `Organisateur : ${raw.organisateur}` : "";
+    const notes = String(raw.notes ?? org ?? "").trim();
+    const id = String(raw.id || raw.horodateur || `e_${idx}_${date}_${title}`).trim();
+    return {
+      id,
+      title,
+      date,
+      time,
+      place,
+      category,
+      notes,
+      lat: toCoord(raw.lat),
+      lng: toCoord(raw.lng)
+    };
+  }
 
   function setTempMarker(lat, lng, label){
     if(tempMarker) map.removeLayer(tempMarker);
@@ -172,7 +226,7 @@
       form.elements.lng.value = Number(e.lng).toFixed(6);
       locationHint.textContent = "Lieu positionné sur la carte (cliquez pour déplacer).";
       setTempMarker(Number(e.lat), Number(e.lng), "Position de l’échéance");
-      map.setView([Number(e.lat), Number(e.lng)], 13);
+      map.setView([Number(e.lat), Number(e.lng)], 10);
     } else {
       form.elements.lat.value = "";
       form.elements.lng.value = "";
@@ -192,13 +246,31 @@
     setTempMarker(e.latlng.lat, e.latlng.lng, "Position choisie");
   });
 
-  function loadEvents(){
+  function loadLocalEvents(){
     try {
       const saved = localStorage.getItem(STORE_KEY);
-      return saved ? JSON.parse(saved) : DEFAULT_EVENTS.slice();
-    } catch(e) { return DEFAULT_EVENTS.slice(); }
+      if(!saved) return [];
+      const parsed = JSON.parse(saved);
+      return Array.isArray(parsed) ? parsed.map(normalizeRecord) : [];
+    } catch(e) { return []; }
   }
   function save(){ localStorage.setItem(STORE_KEY, JSON.stringify(events)); }
+
+  async function syncFromJson(){
+    try {
+      const res = await fetch(`${DATA_URL}?t=${Date.now()}`, { cache: "no-store" });
+      if(!res.ok) throw new Error(`HTTP ${res.status}`);
+      const raw = await res.json();
+      if(!Array.isArray(raw)) throw new Error("JSON invalide");
+      events = raw.map(normalizeRecord).filter(x => x.title || x.date);
+      save();
+      sourceHint.textContent = "Sync data.json";
+    } catch(err) {
+      sourceHint.textContent = "Cache local";
+    }
+    render();
+  }
+
   function dateLabel(s){
     if(!s) return {day:"—",month:""};
     const d = new Date(s+"T12:00:00");
@@ -225,7 +297,7 @@
       const date = document.createElement("div"); date.className="datebox";
       date.innerHTML="<b>"+d.day+"</b><span>"+d.month+"</span>";
       const body=document.createElement("div"), title=document.createElement("h3"), p1=document.createElement("p"), p2=document.createElement("p"), tag=document.createElement("span");
-      title.textContent=e.title; p1.textContent=[e.time,e.place].filter(Boolean).join(" · "); p2.textContent=e.notes||"";
+      title.textContent=e.title || "Sans titre"; p1.textContent=[e.time,e.place].filter(Boolean).join(" · "); p2.textContent=e.notes||"";
       tag.className="tag"; tag.textContent=e.category||"Autre";
       body.append(title,p1,p2,tag);
 
@@ -235,7 +307,7 @@
         const go=document.createElement("button");
         go.className="secondary";
         go.textContent="Voir sur la carte";
-        go.addEventListener("click",()=>map.setView([Number(e.lat),Number(e.lng)],13));
+        go.addEventListener("click",()=>map.setView([Number(e.lat),Number(e.lng)],10));
         actions.append(go);
       }
       const edit=document.createElement("button");
@@ -269,6 +341,7 @@
     });
   }
   function escapeHtml(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+
   form.addEventListener("submit",e=>{
     e.preventDefault(); const f=new FormData(e.currentTarget);
     const id=String(f.get("id")||"").trim();
@@ -282,8 +355,8 @@
       place:String(f.get("place")).trim(),
       category:String(f.get("category")),
       notes:String(f.get("notes")).trim(),
-      lat:f.get("lat")?Number(f.get("lat")):null,
-      lng:f.get("lng")?Number(f.get("lng")):null
+      lat:toCoord(f.get("lat")),
+      lng:toCoord(f.get("lng"))
     };
     if(id){
       const idx = events.findIndex(x => x.id === id);
@@ -297,6 +370,7 @@
     render();
   });
   cancelEditBtn.addEventListener("click", resetFormState);
+  document.getElementById("refresh").addEventListener("click", syncFromJson);
   document.getElementById("search").addEventListener("input",render);
   document.getElementById("filter").addEventListener("change",render);
   document.getElementById("fit").addEventListener("click",()=>{
@@ -305,16 +379,16 @@
   });
   document.getElementById("export").addEventListener("click",()=>{
     const blob=new Blob([JSON.stringify(events,null,2)],{type:"application/json"});
-    const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="echeances-dmf77.json";a.click();URL.revokeObjectURL(a.href);
+    const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="data.json";a.click();URL.revokeObjectURL(a.href);
   });
   document.getElementById("import").addEventListener("change",async e=>{
     const file=e.target.files[0];if(!file)return;
     try{
       const data=JSON.parse(await file.text());
       if(!Array.isArray(data))throw new Error();
-      const valid=data.filter(x=>x&&x.title&&x.date);
+      const valid=data.map(normalizeRecord).filter(x=>x.title&&x.date);
       if(!confirm(`Remplacer les ${events.length} échéance(s) actuelle(s) par ${valid.length} échéance(s) importée(s) ?`)) return;
-      events=valid.map((x,i)=>({...x, id: x.id || `e${Date.now()}_${i}`}));
+      events=valid;
       save();
       resetFormState();
       render();
@@ -322,7 +396,9 @@
     }catch(err){alert("Fichier JSON invalide.");}
     e.target.value="";
   });
+
   render();
+  syncFromJson();
 })();
 </script>
 </body>
